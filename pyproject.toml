@@ -46,7 +46,7 @@ classifiers = [
 dependencies = [
     "fastapi>=0.95.0",
     "uvicorn[standard]>=0.21.1",
-    "daffi==4.0.0",
+    "daffi>=5.0.0,<6",
     "cryptography>=41.0.0",
 ]
 dynamic = [

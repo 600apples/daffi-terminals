@@ -1,14 +1,15 @@
 """
 daffi-terminals router — FastAPI web server + daffi TermRouter node.
 
-TermRouter @callback functions (called remotely by worker nodes):
+TermRouter service methods (called remotely by worker nodes):
   send_terminal_output(term_id, data)   → None   (PTY output → browser WebSocket)
   terminal_closed(term_id)             → None   (PTY session ended → close WebSocket)
 
-The TermRouter Client registers ``on_member_added`` / ``on_member_removed``
+The TermRouter client registers ``on_member_added`` / ``on_member_removed``
 handlers so it learns about worker connect/disconnect events without any
 explicit "register" call from the worker.  When a worker connects,
-``_on_member_added`` fetches its metadata by calling get_worker_info() on it.
+``_on_member_added`` fetches its metadata by calling get_worker_info() on
+that worker's service.
 """
 
 import uuid
@@ -20,7 +21,8 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Dict
 
 if TYPE_CHECKING:
-    from daffi.aio import AsyncClient
+    from daffi.aio import AsyncClient, AsyncService
+    from daffi.transports import UnixTransport
 
 import uvicorn
 from fastapi import FastAPI, WebSocket, APIRouter
@@ -28,9 +30,11 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.websockets import WebSocketDisconnect
 
-from daffi import callback
+from daffi._bindings import get_available_members
 from daffi.utils.logger import get_daffi_logger
 from daffi.utils import colors
+
+from daffi_terminals._utils import ROUTER_SERVICE
 
 logger = get_daffi_logger("router", colors.green)
 
@@ -41,17 +45,20 @@ STOP_MARKER = None  # sentinel: put in queue to signal terminal session ended
 
 _conn = None                              # daffi AsyncClientConnection for TermRouter
 _ws_queues: Dict[str, asyncio.Queue] = {}      # term_id → asyncio.Queue[bytes | None]
-_workers: Dict[str, "Worker"] = {}       # process_name → Worker
-_worker_terminals: Dict[str, set] = {}   # process_name → set of active term_ids
+_workers: Dict[str, "Worker"] = {}       # display name → Worker currently shown
+_worker_terminals: Dict[str, set] = {}   # worker service name → set of active term_ids
+_member_services: Dict[str, set] = {}    # router member name → worker service names
+_sessions: Dict[str, "_Session"] = {}    # worker service name → live session
+_term_service: Dict[str, str] = {}       # term_id → worker service that owns the PTY
+_join_seq = 0                            # connection order, newest display wins
 # Initialised to an asyncio.Event in WebHandler._lifespan (needs a running loop).
 # All setters (_on_member_added, _on_member_removed, _fetch_worker_info) run as
 # async tasks on that same loop, so plain asyncio.Event.set() is always safe.
 _worker_update_event: asyncio.Event
 
 
-# ─── @callback functions exposed to worker nodes ──────────────────────────────
+# ─── service methods exposed to worker nodes ─────────────────────────────────
 
-@callback
 async def send_terminal_output(term_id: str, data: bytes):
     """Receive a PTY output chunk from a worker and queue it for the browser.
 
@@ -63,7 +70,6 @@ async def send_terminal_output(term_id: str, data: bytes):
         q.put_nowait(data)
 
 
-@callback
 async def terminal_closed(term_id: str):
     """Worker signals that the PTY session has ended — unblock the WebSocket reader."""
     q = _ws_queues.get(term_id)
@@ -86,64 +92,146 @@ class Worker:
         return asdict(self)
 
 
+@dataclass
+class _Session:
+    """One connected worker process."""
+    service: str
+    member: str
+    name: str
+    seq: int
+    worker: Worker
+
+
 # ─── daffi member-lifecycle handlers (called from daffi's poller thread) ──────
 
-async def _fetch_worker_info(member: str) -> None:
-    """Async task: fetch metadata for a freshly-connected worker.
+def _active_service(name: str) -> str | None:
+    """Service name of the newest live worker shown as *name*."""
+    newest = None
+    for session in _sessions.values():
+        if session.name != name:
+            continue
+        if newest is None or session.seq > newest.seq:
+            newest = session
+    return None if newest is None else newest.service
 
-    Spawned as an asyncio.Task from _on_member_added so it runs concurrently
-    without blocking the event-dispatch loop.  A short retry loop absorbs the
-    small window between 'connected' firing and the worker's callback
-    registrations becoming visible to the router.
-    """
+
+def _show_worker(name: str) -> None:
+    """Publish the newest live session for *name*, or mark the name inactive."""
+    service = _active_service(name)
+    if service is None:
+        worker = _workers.get(name)
+        if worker and worker.active:
+            worker.active = False
+            logger.info("Worker disconnected: %s", worker)
+        return
+    session = _sessions[service]
+    previous = _workers.get(name)
+    previous_live = previous is not None and any(
+        s.worker.id == previous.id for s in _sessions.values()
+    )
+    if previous_live and previous.id != session.worker.id:
+        logger.warning(
+            "Duplicate worker name %r detected — previous session deactivated.", name
+        )
+    session.worker.active = True
+    _workers[name] = session.worker
+    logger.info("Worker connected: %s", session.worker)
+
+
+def _close_service_terminals(service: str) -> None:
+    """Unblock every browser session whose shell lived on *service*."""
+    for term_id in list(_worker_terminals.pop(service, set())):
+        _term_service.pop(term_id, None)
+        q = _ws_queues.get(term_id)
+        if q is not None:
+            q.put_nowait(STOP_MARKER)
+
+
+async def _fetch_worker_info(service: str, member: str, seq: int) -> None:
+    """Fetch metadata for a freshly-connected worker service."""
     attempts = 3
     delay = 0.5
     for attempt in range(1, attempts + 1):
         try:
-            logger.debug("get_worker_info(%r) attempt %d …", member, attempt)
-            info = await _conn.rpc(timeout=5, receiver=member).get_worker_info()
+            logger.debug("get_worker_info(%r) attempt %d …", service, attempt)
+            info = await _conn.rpc(service, timeout=5).get_worker_info()
             break
         except Exception as exc:
             if attempt == attempts:
-                logger.error("Failed to fetch info from %r: %s", member, exc)
+                logger.error("Failed to fetch info from %r: %s", service, exc)
                 return
             logger.debug(
                 "get_worker_info(%r) failed (%s); retry %d/%d in %.1fs",
-                member, exc, attempt, attempts, delay,
+                service, exc, attempt, attempts, delay,
             )
             await asyncio.sleep(delay)
             delay *= 2
 
+    name = info.get("name") or service
     worker = Worker(
         host=info["host"],
         mac=info["mac"],
-        process_name=member,
+        process_name=name,
         id=info["id"],
         group=info.get("group") or "",
         active=True,
     )
-    existing = _workers.get(member)
-    if existing and existing.id != worker.id and existing.active:
-        logger.warning(
-            "Duplicate worker name %r detected — previous session deactivated.", member
-        )
-        existing.active = False
-    _workers[member] = worker
-    logger.info("Worker connected: %s", worker)
+    # The member may have left while the call was in flight.
+    if service not in _member_services.get(member, ()):
+        return
+    _sessions[service] = _Session(
+        service=service, member=member, name=name, seq=seq, worker=worker
+    )
+    _show_worker(name)
     _worker_update_event.set()
+
+
+def _worker_services(member: str) -> set[str]:
+    """Service names of *member* that look like a terminal worker."""
+    if _conn is None:
+        return set()
+    found = set()
+    for entry in get_available_members(_conn.client._conn_num):
+        if entry.get("name") != member:
+            continue
+        for method in entry.get("methods") or ():
+            # A service name may contain dots; a method name does not.
+            service, _, name = method.rpartition(".")
+            if name == "get_worker_info" and service and service != ROUTER_SERVICE:
+                found.add(service)
+    return found
+
+
+async def _discover_member(member: str, seq: int) -> None:
+    """Wait until *member* advertises worker methods, then fetch each worker."""
+    services = _worker_services(member)
+    # The methods can arrive just after the join event.  A client member
+    # never offers any, so the wait ends without a worker.
+    for _ in range(6):
+        if services:
+            break
+        await asyncio.sleep(0.2)
+        services = _worker_services(member)
+    if not services:
+        return
+    _member_services[member] = services
+    logger.debug("member added: %s services=%s", member, sorted(services))
+    for service in services:
+        asyncio.create_task(
+            _fetch_worker_info(service, member, seq), name=f"fetch-info-{service}"
+        )
 
 
 async def _on_member_added(member: str) -> None:
     """Called by daffi when a peer joins the network.
 
-    AsyncTaskDispatcher awaits async handlers, so this runs on the event loop.
-    _fetch_worker_info is fired as a separate Task so the handler returns
-    immediately without blocking event delivery for other members.
+    Discovery runs in a task so this handler returns immediately.  The join
+    sequence is taken now, before any retry, so the worker that connected
+    last is the one shown when two share a display name.
     """
-    if member == "TermRouter":
-        return
-    logger.debug("member added: %s", member)
-    asyncio.create_task(_fetch_worker_info(member), name=f"fetch-info-{member}")
+    global _join_seq
+    _join_seq += 1
+    asyncio.create_task(_discover_member(member, _join_seq), name=f"discover-{member}")
 
 
 async def _on_member_removed(member: str) -> None:
@@ -152,22 +240,23 @@ async def _on_member_removed(member: str) -> None:
     Runs on the event loop — asyncio.Queue.put_nowait and asyncio.Event.set
     are safe to call directly without call_soon_threadsafe.
     """
-    if member == "TermRouter":
+    services = _member_services.pop(member, set())
+    if not services:
         return
-    logger.debug("member removed: %s", member)
+    logger.debug("member removed: %s services=%s", member, sorted(services))
 
-    worker = _workers.get(member)
-    if worker:
-        worker.active = False
-        logger.info("Worker disconnected: %s", worker)
+    names = set()
+    for service in services:
+        session = _sessions.pop(service, None)
+        if session is not None:
+            names.add(session.name)
+        # Signal every open terminal session for this worker to close now.
+        # Without this, _pump_output blocks on queue.get() forever because
+        # the dead worker will never send terminal_closed().
+        _close_service_terminals(service)
 
-    # Signal every open terminal session for this worker to close now.
-    # Without this, _pump_output blocks on queue.get() forever because
-    # the dead worker will never send terminal_closed().
-    for term_id in list(_worker_terminals.pop(member, set())):
-        q = _ws_queues.get(term_id)
-        if q is not None:
-            q.put_nowait(STOP_MARKER)
+    for name in names:
+        _show_worker(name)
 
     _worker_update_event.set()
 
@@ -221,12 +310,16 @@ class WebHandler:
         ssl_cert: str | None = None,
         ssl_key:  str | None = None,
         daffi_client: "AsyncClient | None" = None,
+        daffi_service: "AsyncService | None" = None,
+        unix_transport: "UnixTransport | None" = None,
     ) -> None:
         self.web_host = web_host
         self.web_port = web_port
         self.ssl_cert = ssl_cert
         self.ssl_key  = ssl_key
         self._daffi_client = daffi_client
+        self._daffi_service = daffi_service
+        self._unix_transport = unix_transport
         self._director_sockets: Dict[int, WebSocket] = {}
         self._terminal_sockets: Dict[int, WebSocket] = {}
         self.app = _CancelSafeASGI(self._build_app())
@@ -257,8 +350,14 @@ class WebHandler:
         # async tasks on this same loop, so plain .set() is always safe.
         _worker_update_event = asyncio.Event()
 
-        # Connect the AsyncClient on the uvicorn event loop.
-        conn = await self._daffi_client.connect()
+        # Connect on the uvicorn event loop. The service answers workers;
+        # the client calls them.
+        await self._daffi_service.connect_to_router(
+            self._unix_transport, workers=3, runtime="evented"
+        )
+        conn = await self._daffi_client.connect(
+            self._unix_transport, runtime="evented"
+        )
         _conn = conn
 
         observer = asyncio.create_task(self._worker_update_observer())
@@ -295,6 +394,7 @@ class WebHandler:
             pass
 
         await self._daffi_client.stop()
+        await self._daffi_service.stop()
 
     # ── HTTP ──────────────────────────────────────────────────────────────────
 
@@ -317,12 +417,13 @@ class WebHandler:
         preventing a stalled node from blocking the router indefinitely.
         """
         worker = _workers.get(worker_id)
-        if not worker or not worker.active:
+        service = _active_service(worker_id)
+        if not worker or not worker.active or service is None:
             return {}
         rpc_timeout = 3
         try:
             facts = await asyncio.wait_for(
-                _conn.rpc(timeout=rpc_timeout, receiver=worker_id).get_host_facts(),
+                _conn.rpc(service, timeout=rpc_timeout).get_host_facts(),
                 timeout=rpc_timeout + 1,
             )
             return facts or {}
@@ -377,20 +478,27 @@ class WebHandler:
             await websocket.close(code=1008)
             return
 
+        service = _active_service(worker_id)
+        if service is None:
+            await websocket.close(code=1008)
+            return
+
         term_id = str(uuid.uuid4())
         queue: asyncio.Queue = asyncio.Queue()
         _ws_queues[term_id] = queue
-        _worker_terminals.setdefault(worker_id, set()).add(term_id)
+        _worker_terminals.setdefault(service, set()).add(term_id)
+        _term_service[term_id] = service
         tid = id(websocket)
         self._terminal_sockets[tid] = websocket
 
         # Tell the worker to start a PTY for this session.
         try:
-            await _conn.rpc(timeout=10, receiver=worker_id).start_terminal(term_id)
+            await _conn.rpc(service, timeout=10).start_terminal(term_id)
         except Exception as exc:
             logger.error("start_terminal on %r failed: %s", worker_id, exc)
             _ws_queues.pop(term_id, None)
-            _worker_terminals.get(worker_id, set()).discard(term_id)
+            _worker_terminals.get(service, set()).discard(term_id)
+            _term_service.pop(term_id, None)
             await websocket.close()
             return
 
@@ -422,13 +530,13 @@ class WebHandler:
                     continue
                 cmd, body = payload[0], payload[1:]
                 if cmd == 0x01:  # DATA
-                    await _conn.rpc_nowait(receiver=worker_id).receive_terminal_input(
+                    await _conn.rpc_nowait(service).receive_terminal_input(
                         term_id, body
                     )
                 elif cmd == 0x02:  # RESIZE
                     try:
                         rows, cols = map(int, body.decode().split(","))
-                        await _conn.rpc_nowait(receiver=worker_id).resize_terminal(
+                        await _conn.rpc_nowait(service).resize_terminal(
                             term_id, rows, cols
                         )
                     except (ValueError, UnicodeDecodeError):
@@ -442,10 +550,11 @@ class WebHandler:
                 pass
             output_task.cancel()
             _ws_queues.pop(term_id, None)
-            _worker_terminals.get(worker_id, set()).discard(term_id)
+            _worker_terminals.get(service, set()).discard(term_id)
+            _term_service.pop(term_id, None)
             self._terminal_sockets.pop(tid, None)
             try:
-                await _conn.rpc_nowait(receiver=worker_id).stop_terminal(term_id)
+                await _conn.rpc_nowait(service).stop_terminal(term_id)
             except Exception:
                 pass
 
