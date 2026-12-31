@@ -463,14 +463,8 @@ def _distro_info() -> tuple[str, str]:
 
     if sys.platform.startswith("linux"):
         try:
-            with open("/etc/os-release") as f:
-                info = dict(
-                    line.strip().split("=", 1)
-                    for line in f
-                    if "=" in line
-                )
-            return (info.get("NAME", "").strip('"'),
-                    info.get("VERSION", "").strip('"'))
+            info = platform.freedesktop_os_release()
+            return info.get("NAME", ""), info.get("VERSION") or info.get("VERSION_ID", "")
         except Exception:
             return "", ""
 
