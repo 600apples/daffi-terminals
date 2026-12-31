@@ -5,13 +5,12 @@ import socket
 import subprocess
 import sys
 import threading
-import uuid
 from argparse import Namespace
 
 from daffi.utils.logger import get_daffi_logger
 from daffi.utils import colors
 
-from daffi_terminals._utils import silence_native_stdio
+from daffi_terminals._utils import rpc_transport, silence_native_stdio, worker_display_name
 
 logger = get_daffi_logger("worker", colors.cyan)
 
@@ -74,12 +73,12 @@ def start_worker(args: Namespace) -> None:
     """
     Start a worker node:
       1. (macOS only) Spawn the PTY helper while we're still single-threaded.
-      2. Import worker.py — this registers all @callback functions globally.
-      3. Connect to the daffi Router.
-      4. Block until killed (daffi autoreconnect handles reconnection).
+      2. Offer the worker methods as a service named after this worker.
+      3. Connect a client, used to call the TermRouter service.
+      4. Reconnect both if the router goes away, until the process is killed.
 
-    The TermRouter discovers this worker via a 'connected' daffi event and
-    calls get_worker_info() to fetch metadata (host, mac, id).
+    The TermRouter discovers this worker from the service methods and calls
+    get_worker_info() to fetch metadata (host, mac, id).
     """
     debug = bool(getattr(args, "debug", False))
     logger.debug("start_worker: args=%r (pid=%d)", vars(args), os.getpid())
@@ -89,7 +88,6 @@ def start_worker(args: Namespace) -> None:
     if sys.platform == "darwin":
         helper_sock, helper_proc = _spawn_pty_helper(debug=debug)
 
-    # Import triggers @callback registration for all worker functions.
     logger.debug("importing daffi_terminals.worker.worker …")
     import daffi_terminals.worker.worker as _worker_module
 
@@ -97,142 +95,108 @@ def start_worker(args: Namespace) -> None:
         _worker_module._helper_sock = helper_sock
         _worker_module._helper_proc = helper_proc
 
-    from daffi import Client, TCPTransport
+    from daffi import Client, Service
 
-    worker_name = args.name or f"{socket.gethostname()}-0x{uuid.uuid4().hex[:8]}"
-
+    worker_name = worker_display_name(args.name, socket.gethostname())
+    # The service name is the process UUID, so two workers with the same
+    # display name stay separately addressable.  The UUID is 36 bytes and the
+    # longest method is receive_terminal_input (22), which fits in 64.
+    service_name = _worker_module._WORKER_UUID
+    # Same gate as the router CLI: both flags enable TLS. The certificate is
+    # what the worker checks the router against.
     ssl_cert = getattr(args, "ssl_cert", None) or ""
     ssl_key = getattr(args, "ssl_key", None) or ""
-    # Same gate as the router CLI: both flags enable TLS.  On the client the
-    # certificate is the CA trust material (self-signed setups share the
-    # router's cert); the key is unused for outbound TLS.
     use_tls = bool(ssl_cert and ssl_key)
-    tcp_kwargs = {}
     if use_tls:
-        tcp_kwargs = {"tls": True, "ca": ssl_cert}
-    transport = TCPTransport(args.rpc_host, int(args.rpc_port), **tcp_kwargs)
+        args.ssl_key = ""  # rpc_transport treats a lone cert as the CA to check
+        args.ssl_cert = ssl_cert
+    transport = rpc_transport(args)
 
-    # Set _GROUP before the first connect() so get_worker_info() returns the
-    # correct value.  The router calls get_worker_info() immediately on the
-    # 'connected' event — setting it after connect() would lose the race.
+    # Set these before the service connects. The router calls get_worker_info()
+    # as soon as it sees the service.
     _worker_module._GROUP = getattr(args, "group", None) or ""
+    _worker_module._NAME = worker_name
 
     RECONNECT_DELAY = 3.0
-
-    def _make_client() -> Client:
-        return Client(
-            app_name=worker_name,
-            transport=transport,
-        )
-
-    # _should_exit is set by the signal handler to break the reconnect loop.
-    # _current_client holds a mutable reference so the handler can always stop
-    # whichever client happens to be active at interrupt time.
     _should_exit = threading.Event()
-    _current_client: list[Client] = [None]  # type: ignore[list-item]
+    _live: list = [None, None]  # service, client
+
+    def _stop_live() -> None:
+        service, client = _live
+        _live[0] = _live[1] = None
+        for node in (client, service):
+            if node is None:
+                continue
+            try:
+                node.stop()
+            except Exception:
+                logger.debug("stop raised", exc_info=True)
 
     def _graceful_exit(signum, _frame):
-        logger.debug("signal %d received; stopping daffi client", signum)
+        logger.debug("signal %d received; stopping worker", signum)
         _should_exit.set()
-        try:
-            if _current_client[0] is not None:
-                _current_client[0].stop()
-        except Exception:
-            pass
+        _stop_live()
 
-    signal.signal(signal.SIGINT,  _graceful_exit)
+    signal.signal(signal.SIGINT, _graceful_exit)
     signal.signal(signal.SIGTERM, _graceful_exit)
 
     logger.debug("entering reconnect loop (pid=%d)", os.getpid())
 
-    client: Client | None = None
-
-    def _fresh_connect() -> bool:
-        """Create a new Client and connect, storing it in *client* / *_current_client*.
-
-        Returns True on success, False if the exit signal is set.
-        Retries indefinitely (with RECONNECT_DELAY between attempts) until either
-        connected or the exit event fires.
-        """
-        nonlocal client
+    def _connect() -> bool:
+        """Connect the service and the caller client. Retry until stopped."""
         while not _should_exit.is_set():
-            if client is not None:
-                try:
-                    client.stop()
-                except Exception:
-                    pass
-            client = _make_client()
-            _current_client[0] = client
-            # daffi's Application.__init__ calls set_signal_handler() internally,
-            # which overwrites whatever SIGINT/SIGTERM handler was in place before.
-            # Re-install ours immediately so Ctrl-C always reaches _graceful_exit.
-            signal.signal(signal.SIGINT,  _graceful_exit)
+            _stop_live()
+            service = Service(service_name, callbacks=list(_worker_module.WORKER_METHODS))
+            client = Client()
+            _live[0], _live[1] = service, client
+            # daffi replaces the signal handlers when a node starts.
+            signal.signal(signal.SIGINT, _graceful_exit)
             signal.signal(signal.SIGTERM, _graceful_exit)
             try:
                 logger.debug(
                     "connecting: host=%s port=%s tls=%s",
                     args.rpc_host, args.rpc_port, use_tls,
                 )
-                conn = client.connect()
-                _worker_module._conn = conn
+                # One worker thread: keystrokes are separate calls, and more
+                # than one thread writes them to the PTY out of order.
+                service.connect_to_router(transport, workers=1)
+                _worker_module._conn = client.connect(transport)
                 return True
             except Exception as exc:
                 logger.warning(
                     "Connect failed (%s); retrying in %.1fs...", exc, RECONNECT_DELAY
                 )
+                _stop_live()
                 _should_exit.wait(timeout=RECONNECT_DELAY)
         return False
 
     try:
-        if not _fresh_connect():
-            return  # exit signal arrived during initial connect retries
+        if not _connect():
+            return
 
         logger.info(
             "%r connected to router at %s:%s", worker_name, args.rpc_host, args.rpc_port
         )
 
         while not _should_exit.is_set():
-            try:
-                # join() blocks until disconnect; it attempts one internal
-                # reconnect automatically before returning.
-                client.join()
-            except Exception as exc:
-                if _should_exit.is_set():
-                    break
-                logger.warning(
-                    "Connection lost (%s); reconnecting in %.1fs...",
-                    exc, RECONNECT_DELAY,
-                )
-                _should_exit.wait(timeout=RECONNECT_DELAY)
-            else:
-                if _should_exit.is_set():
-                    break
-                # join() returned normally.  If daffi's internal reconnect
-                # succeeded, _conn_num is still populated — loop back to
-                # re-join the same client without touching anything.
-                if client._conn_num is not None:
-                    continue
-                # Internal reconnect failed silently (no exception raised);
-                # fall through to do a full reconnect.
-                logger.info(
-                    "Connection lost; reconnecting in %.1fs...", RECONNECT_DELAY
-                )
-                _should_exit.wait(timeout=RECONNECT_DELAY)
-
+            service, client = _live
+            service_up = service is not None and service._daffi_running
+            client_up = client is not None and client._conn_num is not None and not client._disconnected
+            if service_up and client_up:
+                _should_exit.wait(timeout=0.5)
+                continue
             if _should_exit.is_set():
                 break
-
-            if not _fresh_connect():
+            # The router is gone, so these shells can no longer be used.
+            _worker_module.drop_terminals()
+            logger.info("Connection lost; reconnecting in %.1fs...", RECONNECT_DELAY)
+            _should_exit.wait(timeout=RECONNECT_DELAY)
+            if not _connect():
                 break
-
             logger.info(
                 "%r reconnected to router at %s:%s",
                 worker_name, args.rpc_host, args.rpc_port,
             )
     finally:
         silence_native_stdio()
-        if client is not None:
-            try:
-                client.stop()
-            except Exception:
-                logger.debug("daffi Client.stop() raised", exc_info=True)
+        _stop_live()

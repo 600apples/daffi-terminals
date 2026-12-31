@@ -1,7 +1,7 @@
 """
 daffi-terminals worker — exposes a PTY shell to the TermRouter.
 
-Registered @callback functions (called remotely by the TermRouter):
+Service methods called remotely by the TermRouter:
   get_worker_info()                        → dict
   get_host_facts()                         → dict
   start_terminal(term_id)                  → bool
@@ -27,9 +27,10 @@ import tty
 import uuid
 from threading import Event, Lock, Thread
 
-from daffi import callback
 from daffi.utils.logger import get_daffi_logger
 from daffi.utils import colors
+
+from daffi_terminals._utils import ROUTER_SERVICE
 
 logger = get_daffi_logger("worker", colors.cyan)
 
@@ -68,10 +69,11 @@ logger.info(
     multiprocessing.get_start_method(),
 )
 
-# Set by start_worker() immediately after client.connect().
-# All callbacks below reference this at call time, not at decoration time.
+# Set by start_worker() immediately after the caller client connects.
+# The methods below use it to call the TermRouter service.
 _conn  = None
 _GROUP = ""   # optional group label, set from --group CLI arg
+_NAME  = ""   # display name, set from --name or generated
 
 # Set by start_worker() before daffi is connected when _USE_PTY_HELPER is True.
 # The helper must be forked while the process is still single-threaded so that
@@ -205,7 +207,7 @@ def _run_terminal(term_id: str, ready: Event) -> None:
                 break
             logger.debug("PTY → router: term_id=%s bytes=%d", term_id, len(data))
             try:
-                _conn.rpc_nowait(receiver="TermRouter").send_terminal_output(term_id, data)
+                _conn.rpc_nowait(ROUTER_SERVICE).send_terminal_output(term_id, data)
             except Exception as exc:
                 logger.warning("send_terminal_output failed: %s", exc)
                 break
@@ -219,21 +221,20 @@ def _run_terminal(term_id: str, ready: Event) -> None:
             pass
         _kill_shell(pid)
         try:
-            _conn.rpc_nowait(receiver="TermRouter").terminal_closed(term_id)
+            _conn.rpc_nowait(ROUTER_SERVICE).terminal_closed(term_id)
         except Exception as exc:
             logger.warning("terminal_closed notification failed: %s", exc)
 
 
-# ─── @callback functions exposed to the TermRouter ───────────────────────────
+# ─── methods offered to the TermRouter ───────────────────────────────────────
 
-@callback
 def get_worker_info() -> dict:
     """Return identifying metadata for this worker node."""
     host = socket.gethostname()
     mac = ":".join(
         ["{:02x}".format((uuid.getnode() >> e) & 0xFF) for e in range(0, 48, 8)][::-1]
     )
-    info = {"host": host, "mac": mac, "id": _WORKER_UUID, "group": _GROUP}
+    info = {"host": host, "mac": mac, "id": _WORKER_UUID, "group": _GROUP, "name": _NAME}
     logger.debug("get_worker_info → %s", info)
     return info
 
@@ -484,7 +485,6 @@ def _distro_info() -> tuple[str, str]:
     return "", ""
 
 
-@callback
 def get_host_facts() -> dict:
     """
     Return live Ansible-style host facts for the worker machine.
@@ -513,7 +513,6 @@ def get_host_facts() -> dict:
     return facts
 
 
-@callback
 def start_terminal(term_id: str) -> bool:
     """
     Spawn a PTY shell and wait until the master fd is ready before returning.
@@ -547,7 +546,6 @@ def _kill_shell(pid: int) -> None:
         logger.debug("_kill_shell os.kill failed: %s", exc)
 
 
-@callback
 def stop_terminal(term_id: str):
     """Force the shell to exit so _run_terminal can tear the session down."""
     logger.debug("stop_terminal: term_id=%s", term_id)
@@ -558,7 +556,12 @@ def stop_terminal(term_id: str):
     _kill_shell(pid)
 
 
-@callback
+def drop_terminals() -> None:
+    """End every shell.  Used when the router connection is gone."""
+    for term_id in list(_terminal_pids):
+        stop_terminal(term_id)
+
+
 def receive_terminal_input(term_id: str, data: bytes):
     """Write keyboard bytes from the browser directly into the PTY."""
     fdm = _terminals.get(term_id)
@@ -571,7 +574,6 @@ def receive_terminal_input(term_id: str, data: bytes):
         logger.debug("receive_terminal_input: unknown term_id=%s", term_id)
 
 
-@callback
 def resize_terminal(term_id: str, rows: int, cols: int):
     """Resize the PTY window (TIOCSWINSZ ioctl)."""
     logger.debug("resize_terminal: term_id=%s rows=%d cols=%d", term_id, rows, cols)
@@ -582,3 +584,13 @@ def resize_terminal(term_id: str, rows: int, cols: int):
             fcntl.ioctl(fdm, tty.TIOCSWINSZ, winsize)
         except OSError as exc:
             logger.debug("resize_terminal ioctl failed: %s", exc)
+
+
+WORKER_METHODS = (
+    get_worker_info,
+    get_host_facts,
+    start_terminal,
+    stop_terminal,
+    receive_terminal_input,
+    resize_terminal,
+)

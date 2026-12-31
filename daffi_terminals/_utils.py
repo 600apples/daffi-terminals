@@ -11,6 +11,49 @@ import os
 import sys
 
 
+# A worker's display name is independent of the daffi service name, which is
+# the worker's UUID.  64 bytes matches the handshake limit used in 3.x.
+MAX_WORKER_NAME = 64
+ROUTER_SERVICE = "TermRouter"
+
+
+def worker_display_name(name: str | None, hostname: str) -> str:
+    """The name shown for a worker: ``--name``, or a short host name plus a suffix."""
+    if name:
+        raw = name.encode()
+        if not name or len(raw) > MAX_WORKER_NAME or "," in name:
+            raise SystemExit(
+                f"worker name must be 1 to {MAX_WORKER_NAME} bytes and contain no comma (got {name!r})"
+            )
+        return name
+    import uuid
+
+    suffix = f"-0x{uuid.uuid4().hex[:8]}"
+    host = hostname or "localhost"
+    room = MAX_WORKER_NAME - len(suffix.encode())
+    encoded = host.encode()
+    if len(encoded) > room:
+        host = encoded[:room].decode("utf-8", "ignore") or "x"
+    return f"{host}{suffix}"
+
+
+def rpc_transport(args):
+    """TCP between the router and its workers.
+
+    With ``--ssl-cert`` and ``--ssl-key``, the router presents that certificate
+    and a worker checks it. The worker does not need the key.
+    """
+    from daffi import TCPTransport
+
+    cert = getattr(args, "ssl_cert", None) or ""
+    key = getattr(args, "ssl_key", None) or ""
+    if cert and key:
+        return TCPTransport(args.rpc_host, int(args.rpc_port), tls=True, cert=cert, key=key)
+    if cert:
+        return TCPTransport(args.rpc_host, int(args.rpc_port), tls=True, ca=cert)
+    return TCPTransport(args.rpc_host, int(args.rpc_port))
+
+
 def silence_native_stdio() -> None:
     """Permanently redirect fd 1 and fd 2 to ``/dev/null``."""
     for stream in (sys.stdout, sys.stderr):

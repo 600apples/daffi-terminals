@@ -14,17 +14,14 @@ logger = get_daffi_logger("router", colors.green)
 def start_router(args: Namespace) -> None:
     """
     Start the TermRouter process:
-      1. Import router.py — this registers the TermRouter @callback functions.
-      2. Start the daffi Router (native message-routing server).
-      3. Register member-added/removed handlers, then connect the TermRouter daffi Client.
-      4. Start the FastAPI web server (blocks until the process exits).
+      1. Start the daffi Router.
+      2. Start the FastAPI web server. Its lifespan connects the TermRouter
+         service and the client that calls workers.
     """
-    # Importing router.py triggers @callback registration for send_terminal_output
-    # and terminal_closed.  This MUST happen before client.connect().
     import daffi_terminals.router.router as _router_module
 
     from daffi import Router, Runtime, TCPTransport, UnixTransport
-    from daffi.aio import AsyncClient
+    from daffi.aio import AsyncClient, AsyncService
 
     rpc_host = args.rpc_host
     rpc_port = int(args.rpc_port)
@@ -48,21 +45,21 @@ def start_router(args: Namespace) -> None:
     )
 
     # ── 1. daffi Router ──────────────────────────────────────────────────────
-    daffi_router = Router(
-        transport=[tcp_transport, unix_transport],
-        runtime=Runtime.EVENTED,
-    )
-    daffi_router.start()
+    daffi_router = Router()
+    daffi_router.start([tcp_transport, unix_transport], runtime=Runtime.EVENTED)
     logger.info("daffi Router listening on %s", tcp_transport.describe())
 
-    # ── 2. TermRouter AsyncClient (local Unix + ephemeral TLS) ────────────────
-    # Connect over the Unix listener.
-    client = AsyncClient(
-        app_name="TermRouter",
-        transport=unix_transport,
-        workers=3,
-        runtime=Runtime.EVENTED,
+    # ── 2. TermRouter service and the client that calls workers ───────────────
+    # Both use the local Unix listener. A service only answers calls; the
+    # client is what calls a worker.
+    service = AsyncService(
+        _router_module.ROUTER_SERVICE,
+        callbacks=[
+            _router_module.send_terminal_output,
+            _router_module.terminal_closed,
+        ],
     )
+    client = AsyncClient(client_name="TermRouter-caller")
 
     # Event handlers MUST be registered before connect().
     client.on_member_added(_router_module._on_member_added)
@@ -78,6 +75,8 @@ def start_router(args: Namespace) -> None:
         ssl_cert=web_ssl_cert or None,
         ssl_key=web_ssl_key or None,
         daffi_client=client,
+        daffi_service=service,
+        unix_transport=unix_transport,
     )
     try:
         web_handler.run()  # blocks until the process is killed
